@@ -1236,6 +1236,7 @@ class NPUModelRunner(GPUModelRunner):
             "max_num_reqs * decode_query_len",
         )
         logits = self.model.compute_logits(hidden_states[sample_indices])
+        logits = self._lmhead_greedy_dist_materialize(logits)
         logits = logits[:num_logits]
 
         # Dispatch tail mirrors GPUModelRunner.sample; refresh it on main bumps.
@@ -1285,6 +1286,65 @@ class NPUModelRunner(GPUModelRunner):
                 )
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+
+    def _lmhead_greedy_dist_materialize(self, shard: torch.Tensor) -> torch.Tensor:
+        """Plan-B greedy distributed sampling (experiment).
+
+        With finegrained_tp_config.enable_greedy_dist_sampling=true the lmhead-TP path
+        returns the local contiguous vocab shard after the DP-axis all-to-all.
+        Each TP-group rank holds the SAME rows over a DIFFERENT vocab quarter,
+        so the global greedy token is two exact allReduce ops away:
+          gmax = allReduce(local_max, MAX)          # exact, no fp addition
+          gid  = allReduce(gid if local_max==gmax else INT64_MAX, MIN)
+        Ties resolve to the smallest global vocab id, matching a dense argmax.
+        The full-width logits are rebuilt one-hot dominant (base = gmax - 25,
+        so runner-up mass is ~e^-25); at temperature 0 the downstream sampler
+        chain (block stats -> probabilistic rejection -> resample) therefore
+        produces token-identical results while the TP all-gather is skipped.
+        Restriction: all requests must be greedy; sampling rows with
+        temperature > 0 degenerate to argmax under this path.
+        """
+        from vllm_ascend.ops.vocab_parallel_embedding import lmhead_greedy_dist_sampling_enabled
+        from vllm.distributed.parallel_state import get_tp_group
+
+        if not lmhead_greedy_dist_sampling_enabled():
+            return shard
+        tp = get_tp_group()
+        vocab_size = self.model_config.get_vocab_size()
+        shard_width = shard.shape[-1]
+        if shard_width * tp.world_size != vocab_size:
+            # Not the expected post-a2a shard (e.g. a skip_gather path);
+            # leave the tensor untouched for the original flow.
+            return shard
+        offset = tp.rank_in_group * shard_width
+        logger.debug(
+            "lmhead greedy dist sampling active rank=%s shard=%s offset=%s rows=%s",
+            tp.rank_in_group,
+            shard_width,
+            offset,
+            shard.shape[0],
+        )
+        masked = getattr(self, "masked_token_ids", None)
+        if masked is not None and masked.numel() > 0:
+            ids = masked.to(shard.device, dtype=torch.int64)
+            local = ids[(ids >= offset) & (ids < offset + shard_width)] - offset
+            if local.numel() > 0:
+                shard = shard.index_fill(-1, local, float("-inf"))
+        mx = shard.max(dim=-1)
+        vals = mx.values.float()
+        gidx = mx.indices.to(torch.int64) + offset
+        import torch.distributed as dist
+
+        gmax = vals.clone()
+        dist.all_reduce(gmax, op=dist.ReduceOp.MAX, group=tp.device_group)
+        cand = torch.where(vals == gmax, gidx, torch.full_like(gidx, torch.iinfo(torch.int64).max))
+        gid = cand.clone()
+        dist.all_reduce(gid, op=dist.ReduceOp.MIN, group=tp.device_group)
+        dtype = shard.dtype
+        base = (gmax.to(dtype) - 25.0).unsqueeze(1)
+        full = base.expand(shard.shape[0], tp.world_size * shard_width).clone()
+        full.scatter_(1, gid.unsqueeze(1), gmax.to(dtype).unsqueeze(1))
+        return full
 
     @contextmanager
     def _preserve_dummy_query_tokens(self, num_tokens: int, uniform_decode: bool):

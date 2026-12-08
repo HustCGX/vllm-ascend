@@ -1482,6 +1482,10 @@ class FinegrainedTPConfig:
     embedding_tensor_parallel_size: int = 1
     mlp_tensor_parallel_size: int = 1
     qkv_iproj_tensor_parallel_size: int = 1
+    # Plan-B greedy distributed sampling: skip the post-a2a vocab all-gather
+    # and rebuild the greedy output from per-rank shard maxima via exact TP
+    # reductions. Not a size field: excluded from _validate_sizes semantics.
+    enable_greedy_dist_sampling: bool = False
 
     @model_validator(mode="after")
     def _validate_sizes(self):

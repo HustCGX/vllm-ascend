@@ -539,6 +539,22 @@ def gather_lm_head_hidden_states(hidden_states: torch.Tensor, capacity: int | No
     return get_lmhead_tp_group().all_gather(hidden_states, dim=0)
 
 
+# ---- Plan-B greedy distributed sampling (experiment, 2026-12-08) ----
+# When finegrained_tp_config.enable_greedy_dist_sampling=true the fine-grained lmhead path
+# stops after the DP-axis all-to-all: each rank keeps its own contiguous vocab
+# shard [rows, V/tp] (global vocab range [tp_rank*V/tp, (tp_rank+1)*V/tp)) and
+# the final TP all-gather is skipped. NPUModelRunnerV2.sample turns the shard
+# into full-width greedy logits via two KB-level exact allReduce ops.
+def lmhead_greedy_dist_sampling_enabled() -> bool:
+    # Config-driven: additional_config["finegrained_tp_config"]
+    # ["enable_greedy_dist_sampling"]. vllm_config serialization reaches
+    # every rank; raw env vars do not survive the Main->EngineCore spawn
+    # for names not registered in vllm.envs.
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    return get_ascend_config().finegrained_tp_config.enable_greedy_dist_sampling
+
+
 def gather_lm_head_outputs(
     output: torch.Tensor,
     parallel_mode: VocabParallelMode,
@@ -558,6 +574,10 @@ def gather_lm_head_outputs(
         output = exchanged.reshape(
             output.shape[0] // group.world_size, output.shape[1] * group.world_size, *output.shape[2:]
         )
+        if lmhead_greedy_dist_sampling_enabled() and group.world_size > 1:
+            # Plan-B: keep the local contiguous vocab shard; the caller runs
+            # cross-rank argmax reductions instead of materializing full logits.
+            return output
         if output_gather_group is not None and output_gather_group.world_size > 1:
             output = output_gather_group.all_gather(output.contiguous(), dim=1 - output.ndim)
         return output
