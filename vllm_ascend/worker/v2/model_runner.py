@@ -107,6 +107,10 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 )
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
+from vllm_ascend.ops.vocab_parallel_embedding import (
+    lmhead_greedy_dist_sampling_enabled,
+    set_lmhead_greedy_step,
+)
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -1235,8 +1239,22 @@ class NPUModelRunner(GPUModelRunner):
             capacity,
             "max_num_reqs * decode_query_len",
         )
-        logits = self.model.compute_logits(hidden_states[sample_indices])
-        logits = self._lmhead_greedy_dist_materialize(logits)
+        # Per-step gate for the greedy distributed-sampling skip: the config
+        # flag authorizes the capability, this check authorizes the step.
+        # Batch must be all-greedy (host-side temperatures, no device sync),
+        # free of token-logprob requests (rebuilt one-hot logits only carry a
+        # correct top-1), and not a spec-decode verification step (rejection
+        # chain is unvalidated against the rebuild). The gate is closed again
+        # in the finally below so any compute_logits outside this call
+        # (prompt-logprob worker, draft paths) keeps the original all-gather.
+        greedy_step = lmhead_greedy_dist_sampling_enabled() and self._lmhead_greedy_step_safe(input_batch)
+        set_lmhead_greedy_step(greedy_step)
+        try:
+            logits = self.model.compute_logits(hidden_states[sample_indices])
+            if greedy_step:
+                logits = self._lmhead_greedy_dist_materialize(logits)
+        finally:
+            set_lmhead_greedy_step(False)
         logits = logits[:num_logits]
 
         # Dispatch tail mirrors GPUModelRunner.sample; refresh it on main bumps.
@@ -1287,6 +1305,38 @@ class NPUModelRunner(GPUModelRunner):
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
+    def _lmhead_greedy_step_safe(self, input_batch) -> bool:
+        """Whether this step may take the greedy distributed-sampling shortcut.
+
+        Host-side only (numpy views on the sampler states + input_batch bookkeeping),
+        so the check adds no device synchronization. Conservative by design:
+        any doubt (missing states, spec-decode verification, a single
+        non-greedy or logprob-requesting request) falls back to the original
+        vocab all-gather path for the whole step.
+        """
+        states = getattr(getattr(self, "sampler", None), "sampling_states", None)
+        if states is None:
+            return False
+        num_reqs = input_batch.num_reqs
+        if num_reqs == 0:
+            return False
+        try:
+            # All rows greedy? (SamplingStates temperatures are the same
+            # source the sampler's own greedy branch consults.)
+            if not bool((states.temperature.np[:num_reqs] == 0.0).all()):
+                return False
+            # Token-logprob requests need true runner-up values; the rebuilt
+            # one-hot only carries a correct top-1.
+            if bool((states.num_logprobs[:num_reqs] != -1).any()):
+                return False
+        except (AttributeError, IndexError):
+            return False
+        # Spec-decode verification reads draft-position logits through the
+        # rejection chain; unvalidated against the one-hot rebuild.
+        if input_batch.num_draft_tokens != 0:
+            return False
+        return True
+
     def _lmhead_greedy_dist_materialize(self, shard: torch.Tensor) -> torch.Tensor:
         """Plan-B greedy distributed sampling (experiment).
 
@@ -1301,10 +1351,10 @@ class NPUModelRunner(GPUModelRunner):
         so runner-up mass is ~e^-25); at temperature 0 the downstream sampler
         chain (block stats -> probabilistic rejection -> resample) therefore
         produces token-identical results while the TP all-gather is skipped.
-        Restriction: all requests must be greedy; sampling rows with
-        temperature > 0 degenerate to argmax under this path.
+        Restriction: only called when _lmhead_greedy_step_safe() has verified
+        the step is all-greedy, logprob-free and spec-decode-free; sampling
+        rows with temperature > 0 degenerate to argmax under this path.
         """
-        from vllm_ascend.ops.vocab_parallel_embedding import lmhead_greedy_dist_sampling_enabled
         from vllm.distributed.parallel_state import get_tp_group
 
         if not lmhead_greedy_dist_sampling_enabled():
