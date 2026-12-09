@@ -1321,13 +1321,18 @@ class NPUModelRunner(GPUModelRunner):
         if num_reqs == 0:
             return False
         try:
+            # Slots are persistent request indices, written by add_request
+            # per req_idx; compact batch rows must map through idx_mapping.
+            # Slicing [:num_reqs] would read stale freed slots (e.g. the
+            # temperature=0.9 the worker warmup request leaves behind).
+            slots = input_batch.idx_mapping_np[:num_reqs]
             # All rows greedy? (SamplingStates temperatures are the same
             # source the sampler's own greedy branch consults.)
-            if not bool((states.temperature.np[:num_reqs] == 0.0).all()):
+            if not bool((states.temperature.np[slots] == 0.0).all()):
                 return False
             # Token-logprob requests need true runner-up values; the rebuilt
             # one-hot only carries a correct top-1.
-            if bool((states.num_logprobs[:num_reqs] != -1).any()):
+            if bool((states.num_logprobs[slots] != -1).any()):
                 return False
         except (AttributeError, IndexError):
             return False
